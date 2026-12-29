@@ -26,7 +26,7 @@ jobs:
         uses: actions/setup-go@v5          # v4 → v5
         with:
           go-version: '1.22'
-          cache: true                       # 有 go.sum 后缓存才生效
+          cache: false                       # 有 go.sum 后缓存才生效
           cache-dependency-path: go.sum
 
       - name: Download deps
