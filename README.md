@@ -7,5 +7,4 @@
 	wssHost = flag.String("wss", "", "websocket地址,[域名]:[端口](非443)")
 	ckSize  = flag.Int("chunk", 64, "websocket每一帧的数据大小(KB),可选值:1-1024")
 	debug   = flag.Bool("debug", false, "是否输出调试信息")
-	## 快速开始
 .\proxy.exe -chunk 64 -wss host.example.com:443 -pwd "password"
