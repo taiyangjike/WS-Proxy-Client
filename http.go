@@ -1,7 +1,31 @@
 package main
 
 // ============================================================
-// 修复版 r3（DeepSeek 第三轮审查逐条落实）
+// 修复版 r5（连接收尾修复：优雅关闭 + 断连日志分级）
+//
+// 本轮修复：
+// P0  隧道能建但客户端几秒后 RST 重连。原因：PipeConn 上行一读到 EOF/RST
+//     就立即 ws.Close()，而 gorilla 的 Close() 只关底层 TCP、不发 WebSocket
+//     Close frame；Worker 侧看到的是异常中断，在途下行数据被丢弃，客户端
+//     等不到回包便强制断开。修法：上行结束先 WriteControl(CloseMessage)，
+//     给下行宽限期把在途帧写完并等 Worker 回 Close；超时才硬关收尾。
+// P1  收尾链路被 -debug 以 [ERROR] 红色刷屏：本地 RST(wsarecv)、
+//     "use of closed network connection"、正常 CloseError 都是预期内断连，
+//     改为 [INFO]；真正的异常仍保留 [ERROR]，便于一眼定位。
+// P2  下行只转发 BinaryMessage，Worker 若用 TextMessage 会静默丢数据，
+//     现对 TextMessage 同样按字节转发。
+// 以下为 r4 及更早轮次的修复（全部保留）
+//
+// 本轮修复：
+// P0  utls.HelloChrome_Auto 自带的 ALPN 扩展是 [h2,http/1.1]，会覆盖 Config.NextProtos；
+//     服务端（Cloudflare 等）因此选中 h2 并直接发 HTTP/2 SETTINGS 帧，而 gorilla/websocket
+//     只会发 HTTP/1.1 Upgrade、用 http.ReadResponse 读 101，于是报
+//     `malformed HTTP response "\x00\x00\x12\x04..."`（0x12 长度 / type=4 SETTINGS）。
+//     修法：Config.NextProtos 固定 http/1.1；BuildHandshakeState 后用新的
+//     ALPNExtension(http/1.1) 替换预设扩展（不原地改，避免包级共享 spec 被污染）；
+//     握手后再校验 NegotiatedProtocol，把同类问题变成可读错误。
+//     这也正是真实浏览器发起 WebSocket 时的 ClientHello 形态（ALPN 仅 http/1.1）。
+// 以下为 r3 及更早轮次的修复（全部保留）
 //
 // 本轮修复（审查清单 P1/P2 全清）：
 // P1  PipeConn 上行 n>0 && err!=nil 丢尾包 → 先写 ws 再判 err；顺带检查 w.Close()
@@ -45,11 +69,20 @@ import (
 
 const wssHostUsage = "websocket地址,[域名]:[端口](非443)"
 
-// 上行结束时等待下行 goroutine 退出的上限；超时后由 handleSOCKS5 的
-// defer conn.Close() 打断可能阻塞在 conn.Write 的下行，避免本 goroutine 永挂。
-const downWaitTimeout = 5 * time.Second
+const (
+	// 上行结束发完 Close frame 后，留给下行把在途数据写完、等 Worker 回 Close 的宽限期。
+	closeGrace = 3 * time.Second
+	// 宽限期到点硬关 ws 后，等待下行 goroutine 退出的上限；超时由 conn.Close() 打断
+	// 可能阻塞在 conn.Write 的下行，避免本 goroutine 永挂。
+	hardCloseWait = 2 * time.Second
+	// 发送 Close frame 的限时。
+	writeControlTimeout = 3 * time.Second
+)
 
-var errLogger *log.Logger
+var (
+	errLogger  *log.Logger
+	infoLogger *log.Logger
+)
 
 var (
 	listenPort = flag.Int("port", 1090, "SOCKS5 代理端口")
@@ -59,15 +92,52 @@ var (
 	debug      = flag.Bool("debug", false, "是否输出调试信息")
 )
 
-func Debug(err error) {
-	if *debug && errLogger != nil {
-		errLogger.Println(err)
+// isExpectedDisconnect：连接结束时的正常/对端关闭，不应按 [ERROR] 报警。
+// 覆盖三类：Go 标准 EOF/ErrClosed、gorilla 正常 Close frame、
+// Windows 下 net 包未包装成 net.ErrClosed 的 WSAECONNRESET / WSAECONNABORTED。
+func isExpectedDisconnect(err error) bool {
+	if err == nil {
+		return false
 	}
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) {
+		switch ce.Code {
+		case websocket.CloseNormalClosure, websocket.CloseGoingAway,
+			websocket.CloseNoStatusReceived, websocket.CloseAbnormalClosure:
+			return true
+		}
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "forcibly closed by the remote host"), // WSAECONNRESET
+		strings.Contains(msg, "established connection was aborted"), // WSAECONNABORTED
+		strings.Contains(msg, "connection reset by peer"),
+		strings.Contains(msg, "broken pipe"),
+		strings.Contains(msg, "i/o timeout"),
+		strings.Contains(msg, "websocket: close sent"):
+		return true
+	}
+	return false
+}
+
+// Debug：预期内断连降级为 [INFO]，真异常才打 [ERROR]
+func Debug(err error) {
+	if !*debug || err == nil || errLogger == nil || infoLogger == nil {
+		return
+	}
+	if isExpectedDisconnect(err) {
+		infoLogger.Printf("连接关闭: %v", err)
+		return
+	}
+	errLogger.Println(err)
 }
 
 func logDebug(format string, args ...any) {
-	if *debug && errLogger != nil {
-		errLogger.Printf(format, args...)
+	if *debug && infoLogger != nil {
+		infoLogger.Printf(format, args...)
 	}
 }
 
@@ -123,7 +193,8 @@ func PipeConn(ws *websocket.Conn, conn net.Conn, src io.Reader) {
 				Debug(err)
 				return
 			}
-			if mt != websocket.BinaryMessage {
+			// Worker 一般用 BinaryMessage；TextMessage 也按字节转发，避免误丢数据。
+			if mt != websocket.BinaryMessage && mt != websocket.TextMessage {
 				_, _ = io.Copy(io.Discard, r)
 				continue
 			}
@@ -161,23 +232,45 @@ func PipeConn(ws *websocket.Conn, conn net.Conn, src io.Reader) {
 			break
 		}
 	}
-	if err := ws.Close(); err != nil {
+	// 关键：gorilla 的 ws.Close() 只关底层 TCP，不发 WebSocket Close frame。
+	// 上行一结束就硬关，Worker 侧会把隧道当成异常中断，在途下行数据直接丢弃，
+	// 客户端等不到回包便 RST 重连（日志里成对的 wsarecv / use of closed）。
+	// 先发标准 Close frame，给下行留宽限期写完数据并等 Worker 回 Close。
+	if err := ws.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+		time.Now().Add(writeControlTimeout)); err != nil {
 		Debug(err)
 	}
 
-	// 限时等待下行：客户端不读时 io.Copy(conn, r) 可能卡在 conn.Write，
-	// 无限等 <-done 会让本 goroutine 永远回不去。超时返回后由
-	// handleSOCKS5 的 defer conn.Close() 打断阻塞的 Write，下行随之退出。
-	timer := time.NewTimer(downWaitTimeout)
-	defer timer.Stop()
+	grace := time.NewTimer(closeGrace)
+	defer grace.Stop()
 	select {
 	case <-done:
-	case <-timer.C:
-		Debug(errors.New("等待下行退出超时，交由 handleSOCKS5 关闭连接"))
+		return
+	case <-grace.C:
+		logDebug("下行未在 %v 内结束，硬关 ws 收尾", closeGrace)
+	}
+
+	// 宽限到点：硬关 ws 打断 NextReader，再限时等下行退出。
+	_ = ws.Close()
+	hard := time.NewTimer(hardCloseWait)
+	defer hard.Stop()
+	select {
+	case <-done:
+	case <-hard.C:
+		// 下行可能卡在 conn.Write（客户端不读）；conn.Close() 必然打断它，
+		// 此后 <-done 保证返回，不会挂住本 goroutine。
+		_ = conn.Close()
+		<-done
 	}
 }
 
-// utlsDialTLSContext：指纹为 Chrome_Auto，避免每次随机导致的偶发 WAF 判定
+// utlsDialTLSContext：Chrome_Auto 指纹 + 强制 ALPN=http/1.1。
+//
+// gorilla/websocket 的 NetDialTLSContext 要求返回的 conn 已完成 TLS 握手，
+// 之后它会按 HTTP/1.1 发 Upgrade 请求并用 http.ReadResponse 等待 101。
+// 若 ALPN 协商成 h2，服务端会直接发 HTTP/2 SETTINGS 帧，读到的就是
+// "malformed HTTP response" + 二进制帧。因此这里必须把 ALPN 限制为 http/1.1。
 func utlsDialTLSContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	var d net.Dialer
 	tcpConn, err := d.DialContext(ctx, network, addr)
@@ -190,7 +283,34 @@ func utlsDialTLSContext(ctx context.Context, network, addr string) (net.Conn, er
 		Debug(err)
 		host = addr // gorilla 传入的 addr 恒为 host:port，仅作兜底
 	}
-	uconn := utls.UClient(tcpConn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
+
+	// NextProtos 单独不够：Chrome/Custom 预设的 ClientHelloSpec 自带 ALPN 扩展，
+	// 会覆盖 Config.NextProtos；因此还要在 BuildHandshakeState 之后替换扩展。
+	cfg := &utls.Config{
+		ServerName: host,
+		NextProtos: []string{"http/1.1"},
+	}
+	uconn := utls.UClient(tcpConn, cfg, utls.HelloChrome_Auto)
+
+	// BuildHandshakeState 是官方提供的"构建后检查/修改 ClientHello"入口，
+	// Handshake 内部再次调用时不会重新套用预设，改过的 Extensions 会重新 marshal。
+	if err := uconn.BuildHandshakeState(); err != nil {
+		Debug(err)
+		tcpConn.Close()
+		return nil, fmt.Errorf("构建 ClientHello 失败: %w", err)
+	}
+	// 用新对象替换而非修改原对象字段：预设的扩展是包级共享状态，
+	// 原地改会污染本进程后续所有连接的 ClientHello。
+	found := false
+	for i, ext := range uconn.Extensions {
+		if _, ok := ext.(*utls.ALPNExtension); ok {
+			uconn.Extensions[i] = &utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}}
+			found = true
+		}
+	}
+	logDebug("ALPN 强制为 http/1.1 (替换预设 ALPN 扩展: %v)", found)
+	// 没有 ALPN 扩展时服务端默认走 HTTP/1.1，无需追加、也不破坏扩展顺序。
+
 	if dl, ok := ctx.Deadline(); ok {
 		_ = uconn.SetDeadline(dl)
 	}
@@ -198,6 +318,12 @@ func utlsDialTLSContext(ctx context.Context, network, addr string) (net.Conn, er
 		Debug(err)
 		tcpConn.Close()
 		return nil, err
+	}
+	// 兜底校验：万一将来换了 utls 版本/预设，别再退化成难以定位的
+	// "malformed HTTP response"，直接给出可判断的错误。
+	if np := uconn.ConnectionState().NegotiatedProtocol; np != "" && np != "http/1.1" {
+		tcpConn.Close()
+		return nil, fmt.Errorf("TLS 协商出 %q，WebSocket 握手需要 http/1.1（请检查 wss 服务端是否强制 HTTP/2）", np)
 	}
 	_ = uconn.SetDeadline(time.Time{})
 	return uconn, nil
@@ -441,8 +567,9 @@ func validateWSSHost(s string) error {
 func main() {
 	flag.Parse()
 
-	// errLogger 在 main 里初始化，消除多 goroutine 懒初始化竞态
+	// 两个 logger 在 main 里初始化，消除多 goroutine 懒初始化竞态
 	errLogger = log.New(os.Stderr, "\033[31m[ERROR]\033[0m ", log.LstdFlags|log.Lshortfile)
+	infoLogger = log.New(os.Stderr, "\033[36m[INFO]\033[0m ", log.LstdFlags|log.Lshortfile)
 
 	// 安全：默认密码为空，启动时强制校验
 	if *passwd == "" {
